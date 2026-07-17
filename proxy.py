@@ -49,7 +49,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "10000"))
 UPSTREAM_HOST = os.environ.get("UPSTREAM_HOST", "127.0.0.1")
-UPSTREAM_PORT = int(os.environ.get("UPSTREAM_PORT", "8642"))
+UPSTREAM_PORT = int(os.environ.get("UPSTREAM_PORT", "8770"))
 UPSTREAM = f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}"
 
 API_SERVER_KEY = os.environ.get("API_SERVER_KEY", "")
@@ -57,12 +57,31 @@ COMPOSIO_API_KEY = os.environ.get("COMPOSIO_API_KEY", "")
 COMPOSIO_API_BASE = os.environ.get("COMPOSIO_API_BASE", "https://backend.composio.dev/api/v3").rstrip("/")
 CORS_ORIGINS = [o.strip() for o in os.environ.get("API_SERVER_CORS_ORIGINS", "").split(",") if o.strip()]
 
+# --- OpenRouter fallback: if the primary model (via the gateway → NVIDIA) fails,
+#     the proxy transparently retries the SAME chat request against OpenRouter so
+#     the business never goes offline on a credit/quota/5xx failure. ---
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_BASE = os.environ.get("OPENROUTER_BASE", "https://openrouter.ai/api/v1").rstrip("/")
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+# HTTP statuses that mean "primary provider failed → fall back".
+FALLBACK_STATUSES = {401, 402, 403, 408, 409, 429, 500, 502, 503, 504}
+
 # Hop-by-hop headers must not be forwarded (RFC 7230 §6.1).
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "content-length",
 }
 STREAM_CHUNK = 8192
+
+
+def _looks_like_error_chunk(chunk):
+    """Best-effort: does the first chunk of a 200 response look like a masked
+    provider error (e.g. NVIDIA returned an error object with HTTP 200) rather
+    than a normal chat completion / SSE token?"""
+    if not chunk:
+        return False
+    low = chunk.lower()
+    return (b'"error"' in low) and (b'"choices"' not in low) and (b'"content"' not in low) and (b'"delta"' not in low)
 
 
 # --------------------------------------------------------------------------- #
@@ -118,6 +137,33 @@ def fetch_tools(toolkits):
                 seen.add(fn)
                 tools.append(tool)
     return tools
+
+
+def fetch_toolkits(search=None, cursor=None, limit=30):
+    """List/search the Composio app catalog (1,000+ apps). Returns a compact
+    shape for the frontend catalog plus the pagination cursor."""
+    query = {"limit": limit}
+    if search:
+        query["search"] = search
+    if cursor:
+        query["cursor"] = cursor
+    data = _composio_request("GET", "/toolkits", query=query)
+    items = data.get("items") or data.get("data") or []
+    apps = []
+    for it in items:
+        meta = it.get("meta") or {}
+        cats = meta.get("categories") or []
+        apps.append({
+            "slug": (it.get("slug") or "").lower(),
+            "name": it.get("name") or it.get("slug"),
+            "description": meta.get("description") or "",
+            "logo": meta.get("logo") or "",
+            "categories": [c.get("name") if isinstance(c, dict) else c for c in cats],
+            "tools_count": meta.get("tools_count"),
+            "no_auth": bool(it.get("no_auth")),
+            "auth_schemes": it.get("auth_schemes") or [],
+        })
+    return {"toolkits": apps, "next_cursor": data.get("next_cursor")}
 
 
 def execute_tool(name, arguments, entity_id):
@@ -224,6 +270,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length) if length else b""
 
     # ---- routing ----
+    def do_HEAD(self):
+        # Render's port probe / health check sends HEAD /. Answer fast.
+        self.send_response(200)
+        self._send_cors()
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
     def do_OPTIONS(self):
         self.send_response(204)
         self._send_cors()
@@ -241,6 +295,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/v1/tools":
             return self.handle_list_tools()
+        if path == "/v1/toolkits":
+            return self.handle_list_toolkits()
         if path == "/v1/connections":
             return self.handle_list_connections()
         return self.proxy_pass()
@@ -251,6 +307,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_execute()
         if path == "/v1/connections/initiate":
             return self.handle_initiate_connection()
+        if path == "/v1/chat/completions" and OPENROUTER_API_KEY:
+            return self.handle_chat_completions()
         return self.proxy_pass()
 
     # Other verbs simply proxy through to the gateway.
@@ -280,6 +338,26 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(e.code, {"error": f"Composio tool discovery failed: {e.reason}"})
         except Exception as e:  # noqa: BLE001
             return self._send_json(502, {"error": f"Composio tool discovery failed: {e}"})
+
+    def handle_list_toolkits(self):
+        if not self._authorized():
+            return self._send_json(401, {"error": "Unauthorized"})
+        if not COMPOSIO_API_KEY:
+            return self._send_json(500, {"error": "COMPOSIO_API_KEY is not set on the server."})
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        search = (qs.get("search", [""]) or [""])[0].strip()
+        cursor = (qs.get("cursor", [""]) or [""])[0].strip()
+        try:
+            limit = int((qs.get("limit", ["30"]) or ["30"])[0])
+        except ValueError:
+            limit = 30
+        limit = max(1, min(limit, 100))
+        try:
+            return self._send_json(200, fetch_toolkits(search or None, cursor or None, limit))
+        except urllib.error.HTTPError as e:
+            return self._send_json(e.code, {"error": f"Composio catalog lookup failed: {e.reason}"})
+        except Exception as e:  # noqa: BLE001
+            return self._send_json(502, {"error": f"Composio catalog lookup failed: {e}"})
 
     def handle_execute(self):
         if not self._authorized():
@@ -337,6 +415,125 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(e.code, {"error": f"Composio connect failed: {e.reason}", "detail": detail})
         except Exception as e:  # noqa: BLE001
             return self._send_json(502, {"error": f"Composio connect failed: {e}"})
+
+    # ---- chat completions with automatic OpenRouter fallback ----
+    def handle_chat_completions(self):
+        """Try the primary path (gateway → NVIDIA). If it fails with a
+        credit/quota/5xx error (or the gateway is down, or the 200 body is a
+        masked error), transparently retry the SAME request on OpenRouter with a
+        fast fallback model so the business stays online."""
+        body = self._read_body()
+        try:
+            payload = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            payload = None
+
+        primary_status, primary_detail = None, b""
+
+        # --- primary attempt: the Hermes gateway ---
+        try:
+            req = urllib.request.Request(UPSTREAM + self.path, data=body or None, method="POST")
+            for k, v in self.headers.items():
+                if k.lower() not in HOP_BY_HOP and k.lower() != "host":
+                    req.add_header(k, v)
+            resp = urllib.request.urlopen(req, timeout=600)
+            if resp.status == 200:
+                first = resp.read(STREAM_CHUNK)
+                if _looks_like_error_chunk(first):
+                    primary_status, primary_detail = "masked", first[:500]
+                    resp.close()
+                else:
+                    return self._relay(resp, prefetched=first, upstream="gateway")
+            else:
+                primary_status = resp.status
+                primary_detail = resp.read()[:500]
+                resp.close()
+        except urllib.error.HTTPError as e:
+            primary_status = e.code
+            primary_detail = e.read()[:500]
+        except Exception as e:  # noqa: BLE001
+            primary_status = "conn"
+            primary_detail = str(e).encode("utf-8", "replace")
+
+        # --- decide whether to fall back ---
+        should_fallback = primary_status in ("masked", "conn") or (
+            isinstance(primary_status, int) and primary_status in FALLBACK_STATUSES
+        )
+        if not should_fallback:
+            code = primary_status if isinstance(primary_status, int) else 502
+            return self._send_json(code, {
+                "error": "Primary model request failed and was not eligible for fallback.",
+                "status": primary_status,
+                "detail": primary_detail.decode("utf-8", "replace")[:500],
+            })
+        if not isinstance(payload, dict):
+            return self._send_json(502, {
+                "error": "Primary model failed and the request body could not be parsed for fallback.",
+            })
+
+        # --- fallback attempt: OpenRouter, same request, swapped model ---
+        fb = dict(payload)
+        fb["model"] = OPENROUTER_MODEL
+        fb_body = json.dumps(fb).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                OPENROUTER_BASE + "/chat/completions", data=fb_body, method="POST"
+            )
+            req.add_header("Authorization", f"Bearer {OPENROUTER_API_KEY}")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Accept", "text/event-stream" if fb.get("stream") else "application/json")
+            # OpenRouter attribution headers (optional but recommended).
+            req.add_header("HTTP-Referer", "https://mavadokuti1.github.io/hermes-inbox-ui/")
+            req.add_header("X-Title", "Hermes Agent OS")
+            resp = urllib.request.urlopen(req, timeout=600)
+            sys.stderr.write(
+                f"[proxy] primary failed ({primary_status}); served via OpenRouter ({OPENROUTER_MODEL})\n"
+            )
+            return self._relay(resp, upstream="openrouter")
+        except urllib.error.HTTPError as e:
+            return self._send_json(e.code, {
+                "error": "Both primary and OpenRouter fallback failed.",
+                "primary_status": primary_status,
+                "openrouter_status": e.code,
+                "detail": e.read().decode("utf-8", "replace")[:500],
+            })
+        except Exception as e:  # noqa: BLE001
+            return self._send_json(502, {
+                "error": f"OpenRouter fallback unreachable: {e}",
+                "primary_status": primary_status,
+            })
+
+    def _relay(self, resp, prefetched=None, upstream=""):
+        """Stream an upstream response through to the client (headers + body),
+        optionally writing an already-read first chunk before the rest."""
+        self.send_response(resp.status)
+        for k, v in resp.headers.items():
+            lk = k.lower()
+            if lk in HOP_BY_HOP or lk.startswith("access-control-"):
+                continue
+            self.send_header(k, v)
+        if upstream:
+            self.send_header("X-Hermes-Upstream", upstream)
+        self._send_cors()
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            if prefetched:
+                self.wfile.write(prefetched)
+                self.wfile.flush()
+            while True:
+                chunk = resp.read(STREAM_CHUNK)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---- transparent pass-through to the Hermes gateway (streams SSE) ----
     def proxy_pass(self):

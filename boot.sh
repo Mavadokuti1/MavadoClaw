@@ -2,17 +2,16 @@
 # Boot script for the MavadoClaw Render service.
 #
 # Topology:
-#   Internet ─▶ proxy.py (0.0.0.0:$PORT) ─▶ Hermes gateway (127.0.0.1:8642)
+#   Internet ─▶ proxy.py (0.0.0.0:$PORT) ─▶ Hermes gateway (127.0.0.1:$UPSTREAM_PORT)
 #
-# The proxy adds Composio tool endpoints (/v1/tools, /v1/tools/execute) and
-# streams everything else straight to the Hermes gateway. The Composio key
-# lives here as a server env var and never reaches the browser.
+# The proxy adds Composio endpoints (/v1/tools, /v1/tools/execute, /v1/connections*)
+# and streams everything else to the Hermes gateway. The Composio key lives here
+# as a server env var and never reaches the browser.
 #
-# 1) Write the NVIDIA model config (unchanged — guarantees the gateway uses the
-#    NVIDIA endpoint and survives disk wipes).
-# 2) Launch the Hermes gateway bound to an INTERNAL port (127.0.0.1:8642).
-# 3) Wait until the gateway is healthy.
-# 4) Launch the proxy on Render's public $PORT.
+# IMPORTANT: Render routes public traffic to whatever port it puts in $PORT — and
+# for this service $PORT happens to be 8642, which is ALSO the Hermes gateway's
+# default API port. So we must pin the gateway to a DIFFERENT internal port and
+# give the public port to the proxy, or they collide.
 
 set -e
 
@@ -30,49 +29,48 @@ for dir in "${HERMES_HOME:-/opt/data}" "/opt/data" "$HOME/.hermes" "/root/.herme
   printf '%s' "$CONFIG" > "$dir/config.yaml" 2>/dev/null && echo "[boot] wrote $dir/config.yaml" || true
 done
 
-# --- Public / internal ports ---
+# --- Ports: proxy owns the public $PORT; gateway gets a distinct internal port ---
 PORT="${PORT:-10000}"
-UPSTREAM_PORT="${UPSTREAM_PORT:-8642}"
+UPSTREAM_PORT="${UPSTREAM_PORT:-8770}"
+# Guarantee the internal port never equals the public port.
+if [ "$UPSTREAM_PORT" = "$PORT" ]; then
+  UPSTREAM_PORT=$((PORT + 1))
+fi
 export PORT UPSTREAM_PORT
 
-# Force the Hermes gateway onto the internal loopback port; the proxy owns $PORT.
+# Force the Hermes gateway onto the internal loopback port.
 export API_SERVER_ENABLED=true
 export API_SERVER_HOST=127.0.0.1
 export API_SERVER_PORT="$UPSTREAM_PORT"
 
-# --- 2) Launch the Hermes gateway (background) ---
+echo "[boot] public PORT=$PORT | internal gateway UPSTREAM_PORT=$UPSTREAM_PORT"
+
+# --- Launch the Hermes gateway (background) ---
 echo "[boot] starting Hermes gateway on 127.0.0.1:$UPSTREAM_PORT"
 hermes gateway run &
-GATEWAY_PID=$!
 
-# --- 3) Wait for the gateway to accept connections ---
-echo "[boot] waiting for gateway health…"
+# --- Wait for the gateway to accept connections on the internal port ---
+# (The gateway daemonizes, so we poll the port rather than track a PID.)
+echo "[boot] waiting for gateway on 127.0.0.1:$UPSTREAM_PORT …"
 i=0
 until python3 - "$UPSTREAM_PORT" <<'PY' 2>/dev/null
 import socket, sys
-s = socket.socket()
-s.settimeout(1)
+s = socket.socket(); s.settimeout(1)
 try:
-    s.connect(("127.0.0.1", int(sys.argv[1])))
-    sys.exit(0)
+    s.connect(("127.0.0.1", int(sys.argv[1]))); sys.exit(0)
 except Exception:
     sys.exit(1)
 PY
 do
   i=$((i + 1))
-  if [ "$i" -ge 90 ]; then
-    echo "[boot] gateway did not come up in time — starting proxy anyway"
-    break
-  fi
-  # If the gateway process already died, stop waiting.
-  if ! kill -0 "$GATEWAY_PID" 2>/dev/null; then
-    echo "[boot] gateway process exited early (pid $GATEWAY_PID)"
+  if [ "$i" -ge 120 ]; then
+    echo "[boot] gateway not reachable after ${i}s — starting proxy anyway (chat may 502 until it comes up)"
     break
   fi
   sleep 1
 done
-echo "[boot] gateway reachable (or timeout) after ${i}s"
+[ "$i" -lt 120 ] && echo "[boot] gateway reachable after ${i}s"
 
-# --- 4) Launch the proxy on the public port (foreground) ---
+# --- Launch the proxy on the public port (foreground) ---
 echo "[boot] starting Composio proxy on 0.0.0.0:$PORT"
 exec python3 /proxy.py
