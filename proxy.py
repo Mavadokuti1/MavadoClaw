@@ -126,6 +126,60 @@ def execute_tool(name, arguments, entity_id):
     return _composio_request("POST", f"/tools/execute/{urllib.parse.quote(name)}", body=body)
 
 
+def list_connections(entity_id):
+    """List the entity's connected accounts as [{toolkit, status, id}]."""
+    data = _composio_request("GET", "/connected_accounts", query={"user_ids": entity_id or "default"})
+    items = data.get("items") or data.get("data") or []
+    out = []
+    for it in items:
+        tk = it.get("toolkit") or {}
+        out.append({
+            "id": it.get("id") or it.get("nanoid"),
+            "toolkit": (tk.get("slug") or it.get("toolkit_slug") or "").lower(),
+            "status": it.get("status"),
+        })
+    return out
+
+
+def _find_auth_config(slug):
+    """Return an existing auth config id for the toolkit, or None."""
+    data = _composio_request("GET", "/auth_configs", query={"toolkit_slug": slug, "limit": 1})
+    items = data.get("items") or data.get("data") or []
+    if not items:
+        return None
+    ac = items[0]
+    return ac.get("id") or ac.get("nanoid")
+
+
+def _create_auth_config(slug):
+    """Create a Composio-managed auth config for the toolkit and return its id."""
+    body = {"toolkit": {"slug": slug}, "auth_config": {"type": "use_composio_managed_auth"}}
+    data = _composio_request("POST", "/auth_configs", body=body)
+    ac = data.get("auth_config") or data
+    return ac.get("id") or data.get("id") or data.get("nanoid")
+
+
+def initiate_connection(slug, entity_id, callback_url=None):
+    """Start an OAuth/link connection for a toolkit; returns a redirect_url the
+    browser opens so the user can authorize the account."""
+    slug = (slug or "").lower()
+    auth_config_id = _find_auth_config(slug) or _create_auth_config(slug)
+    body = {"auth_config_id": auth_config_id, "user_id": entity_id or "default"}
+    if callback_url:
+        body["callback_url"] = callback_url
+    data = _composio_request("POST", "/connected_accounts/link", body=body)
+    redirect = (
+        data.get("redirect_url")
+        or (data.get("connection_data") or {}).get("redirect_url")
+        or (data.get("connectionData") or {}).get("redirectUrl")
+    )
+    return {
+        "redirect_url": redirect,
+        "connection_id": data.get("id") or data.get("nanoid"),
+        "auth_config_id": auth_config_id,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # HTTP handler                                                                 #
 # --------------------------------------------------------------------------- #
@@ -187,12 +241,16 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/v1/tools":
             return self.handle_list_tools()
+        if path == "/v1/connections":
+            return self.handle_list_connections()
         return self.proxy_pass()
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/v1/tools/execute":
             return self.handle_execute()
+        if path == "/v1/connections/initiate":
+            return self.handle_initiate_connection()
         return self.proxy_pass()
 
     # Other verbs simply proxy through to the gateway.
@@ -243,6 +301,42 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(e.code, {"error": f"Composio execution failed: {e.reason}", "detail": detail})
         except Exception as e:  # noqa: BLE001
             return self._send_json(502, {"error": f"Composio execution failed: {e}"})
+
+    # ---- Composio connection endpoints (native Integrations Hub) ----
+    def handle_list_connections(self):
+        if not self._authorized():
+            return self._send_json(401, {"error": "Unauthorized"})
+        if not COMPOSIO_API_KEY:
+            return self._send_json(500, {"error": "COMPOSIO_API_KEY is not set on the server."})
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        entity = (qs.get("entityId", ["default"]) or ["default"])[0]
+        try:
+            return self._send_json(200, {"connections": list_connections(entity)})
+        except urllib.error.HTTPError as e:
+            return self._send_json(e.code, {"error": f"Composio connection lookup failed: {e.reason}"})
+        except Exception as e:  # noqa: BLE001
+            return self._send_json(502, {"error": f"Composio connection lookup failed: {e}"})
+
+    def handle_initiate_connection(self):
+        if not self._authorized():
+            return self._send_json(401, {"error": "Unauthorized"})
+        if not COMPOSIO_API_KEY:
+            return self._send_json(500, {"error": "COMPOSIO_API_KEY is not set on the server."})
+        try:
+            payload = json.loads(self._read_body() or b"{}")
+        except json.JSONDecodeError:
+            return self._send_json(400, {"error": "Invalid JSON body."})
+        toolkit = payload.get("toolkit")
+        if not toolkit:
+            return self._send_json(400, {"error": "Missing toolkit slug."})
+        try:
+            res = initiate_connection(toolkit, payload.get("entityId"), payload.get("callbackUrl"))
+            return self._send_json(200, res)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:500]
+            return self._send_json(e.code, {"error": f"Composio connect failed: {e.reason}", "detail": detail})
+        except Exception as e:  # noqa: BLE001
+            return self._send_json(502, {"error": f"Composio connect failed: {e}"})
 
     # ---- transparent pass-through to the Hermes gateway (streams SSE) ----
     def proxy_pass(self):
